@@ -1,0 +1,8 @@
+streamlit
+pdfplumber
+Pillow
+easyocr
+numpy
+pandas
+gspread
+google-auth
