@@ -8,7 +8,7 @@ import pandas as pd
 import pdfplumber
 import requests
 import streamlit as st
-from PIL import Image, ImageEnhance, ImageOps
+from PIL import Image, ImageEnhance, ImageFilter, ImageOps
 
 # ========================
 # CONFIGURACIÓN DE PÁGINA
@@ -126,72 +126,59 @@ def limpiar_numero_doc(doc_str):
 
 
 def buscar_trabajador_por_cedula(cedula, df_usuarios):
-    """Busca un trabajador en la hoja Usuarios usando la cédula limpia."""
     ced_limpia = limpiar_numero_doc(cedula)
     if not ced_limpia or df_usuarios.empty:
         return None
     col_doc = df_usuarios["CÉDULA / USUARIO"].astype(str).apply(limpiar_numero_doc)
     match = df_usuarios[col_doc == ced_limpia]
-    if match.empty:
-        return None
-    return match.iloc[0].to_dict()
+    return match.iloc[0].to_dict() if not match.empty else None
 
 
 def detectar_cedula_en_texto_con_bd(texto, df_usuarios):
-    """
-    Si el regex no capturó la cédula por ruido OCR, busca cualquiera de las
-    cédulas reales registradas en la hoja Usuarios dentro del texto extraído.
-    """
     if not texto or df_usuarios.empty:
         return ""
-    solo_digitos_texto = re.sub(r"[\.\s\-]", "", texto)
+    solo_digitos = re.sub(r"[\.\s\-]", "", texto)
     for _, row in df_usuarios.iterrows():
         ced = limpiar_numero_doc(row.get("CÉDULA / USUARIO", ""))
-        if len(ced) >= 6 and ced in solo_digitos_texto:
+        if len(ced) >= 6 and ced in solo_digitos:
             return ced
     return ""
 
 
 # ========================
-# LECTOR ÓPTICO MULTI-FORMATO
+# LECTOR ÓPTICO MEJORADO
 # ========================
 def normalizar_fecha(texto_fecha):
-    """Convierte fechas de Valle Salud, Metrosalud, SURA o delagente a YYYY-MM-DD."""
     if not texto_fecha:
         return ""
-    s = texto_fecha.strip().lower().replace(".", "")
+    s = re.sub(r"\s+", " ", texto_fecha.strip().lower().replace(".", " "))
 
-    # 1. dd/mm/yyyy o dd-mm-yyyy
-    m = re.search(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", s)
+    m = re.search(r"(\d{1,2})\s*[/-]\s*(\d{1,2})\s*[/-]\s*(20\d{2})", s)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return f"{y:04d}-{mo:02d}-{d:02d}"
 
-    # 2. dd-dic-2026
-    m = re.search(r"(\d{1,2})[-\s]+([a-z]+)[-\s]+(\d{4})", s)
-    if m and m.group(2) in MESES_NUM:
-        return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(2)]:02d}-{int(m.group(1)):02d}"
+    m = re.search(r"(\d{1,2})\s*[-\s]\s*(ene|feb|mar|abr|may|jun|jul|ago|sept?|oct|nov|dic)[a-z]*\s*[-\s]\s*(20\d{2})", s)
+    if m:
+        return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(2)[:3]]:02d}-{int(m.group(1)):02d}"
 
-    # 3. Nov 14/2026
-    m = re.search(r"([a-z]+)\s*(\d{1,2})/(\d{4})", s)
-    if m and m.group(1) in MESES_NUM:
-        return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(1)]:02d}-{int(m.group(2)):02d}"
+    m = re.search(r"(ene|feb|mar|abr|may|jun|jul|ago|sept?|oct|nov|dic)[a-z]*\s*(\d{1,2})\s*/\s*(20\d{2})", s)
+    if m:
+        return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(1)[:3]]:02d}-{int(m.group(2)):02d}"
 
-    # 4. MARTES 01 DE DICIEMBRE DE 2026
-    m = re.search(r"(\d{1,2})\s+de\s+([a-z]+)\s+de\s+(\d{4})", s)
-    if m and m.group(2) in MESES_NUM:
+    m = re.search(r"(\d{1,2})\s+de\s+(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+de\s+(20\d{2})", s)
+    if m:
         return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(2)]:02d}-{int(m.group(1)):02d}"
 
     return ""
 
 
 def extraer_todas_las_fechas(texto):
-    """Extrae y normaliza todas las fechas únicas encontradas en el texto."""
     patrones = [
-        r"\b\d{1,2}[/-]\d{1,2}[/-]20\d{2}\b",
-        r"\b\d{1,2}[-\s]+(?:ene|feb|mar|abr|may|jun|jul|ago|sep|sept|oct|nov|dic)[a-z\.]*[-\s]+20\d{2}\b",
-        r"\b(?:ene|feb|mar|abr|may|jun|jul|ago|sep|sept|oct|nov|dic)[a-z\.]*\s*\d{1,2}/20\d{2}\b",
+        r"\b\d{1,2}\s*[/-]\s*\d{1,2}\s*[/-]\s*20\d{2}\b",
+        r"\b\d{1,2}\s*[-\s]+(?:ene|feb|mar|abr|may|jun|jul|ago|sept?|oct|nov|dic)[a-z\.]*[-\s]+20\d{2}\b",
+        r"\b(?:ene|feb|mar|abr|may|jun|jul|ago|sept?|oct|nov|dic)[a-z\.]*\s*\d{1,2}\s*/\s*20\d{2}\b",
         r"\b\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+de\s+20\d{2}\b",
     ]
     encontradas = []
@@ -203,20 +190,72 @@ def extraer_todas_las_fechas(texto):
     return encontradas
 
 
-def preprocesar_imagen_ocr(img):
-    """Mejora contraste, nitidez y tamaño para fotos de celular / marcas de agua."""
-    # Redimensionar si es demasiado grande para mejorar velocidad sin perder lectura
-    max_lado = 1800
+def redimensionar_imagen(img, max_lado=1800):
     w, h = img.size
     if max(w, h) > max_lado:
         escala = max_lado / float(max(w, h))
-        img = img.resize((int(w * escala), int(h * escala)), Image.LANCZOS)
+        return img.resize((int(w * escala), int(h * escala)), Image.LANCZOS)
+    return img
 
+
+def preprocesar_pasada_1(img):
+    """Escala de grises con autocontraste y nitidez."""
+    img = redimensionar_imagen(img)
     gray = ImageOps.grayscale(img)
     gray = ImageOps.autocontrast(gray, cutoff=2)
-    gray = ImageEnhance.Contrast(gray).enhance(1.5)
-    gray = ImageEnhance.Sharpness(gray).enhance(1.4)
+    gray = ImageEnhance.Contrast(gray).enhance(1.6)
+    gray = ImageEnhance.Sharpness(gray).enhance(1.5)
     return gray.convert("RGB")
+
+
+def preprocesar_pasada_2_sin_sombra(img):
+    """Aplanado de fondo para atenuar sombras y marcas de agua claras (ej. EPS SURA)."""
+    img = redimensionar_imagen(img)
+    gray = ImageOps.grayscale(img)
+    fondo = gray.filter(ImageFilter.GaussianBlur(radius=25))
+    arr_g = np.asarray(gray, dtype=np.float32)
+    arr_f = np.asarray(fondo, dtype=np.float32) + 1.0
+    norm = np.clip((arr_g / arr_f) * 235.0, 0, 255).astype(np.uint8)
+    norm = np.where(norm > 188, 255, norm).astype(np.uint8)
+    return Image.fromarray(norm, mode="L").convert("RGB")
+
+
+def agrupar_detecciones_por_fila(resultados_ocr):
+    """Reconstruye filas horizontales usando coordenadas Y/X para conservar el orden de las tablas."""
+    if not resultados_ocr:
+        return ""
+    items = []
+    for bbox, txt, conf in resultados_ocr:
+        if conf < 0.18 or not txt or not txt.strip():
+            continue
+        ys = [pt[1] for pt in bbox]
+        xs = [pt[0] for pt in bbox]
+        y_centro = sum(ys) / 4.0
+        altura = max(ys) - min(ys)
+        x_izq = min(xs)
+        items.append((y_centro, x_izq, altura, txt.strip()))
+    if not items:
+        return ""
+
+    items.sort(key=lambda x: x[0])
+    alt_mediana = sorted(i[2] for i in items)[len(items) // 2]
+    umbral_y = max(10.0, alt_mediana * 0.6)
+
+    filas = []
+    fila_actual = [items[0]]
+    y_ref = items[0][0]
+    for it in items[1:]:
+        if abs(it[0] - y_ref) <= umbral_y:
+            fila_actual.append(it)
+            y_ref = sum(x[0] for x in fila_actual) / len(fila_actual)
+        else:
+            fila_actual.sort(key=lambda x: x[1])
+            filas.append(" | ".join(x[3] for x in fila_actual))
+            fila_actual = [it]
+            y_ref = it[0]
+    fila_actual.sort(key=lambda x: x[1])
+    filas.append(" | ".join(x[3] for x in fila_actual))
+    return "\n".join(filas)
 
 
 @st.cache_resource(show_spinner=False)
@@ -225,39 +264,67 @@ def obtener_reader_ocr():
     return easyocr.Reader(["es"], gpu=False)
 
 
+def ejecutar_ocr_imagen(img, reader):
+    res1 = reader.readtext(np.array(preprocesar_pasada_1(img)), detail=1, paragraph=False)
+    texto1 = agrupar_detecciones_por_fila(res1)
+    if len(texto1) < 120 or not re.search(r"\b\d{6,11}\b", re.sub(r"[\.\s]", "", texto1)):
+        res2 = reader.readtext(np.array(preprocesar_pasada_2_sin_sombra(img)), detail=1, paragraph=False)
+        texto2 = agrupar_detecciones_por_fila(res2)
+        if len(texto2) > len(texto1):
+            return texto2, "OCR (2ª pasada anti-sombra)"
+    return texto1, "OCR (1ª pasada)"
+
+
 def extraer_texto_archivo(uploaded_file):
     nombre = uploaded_file.name.lower()
     raw = uploaded_file.read()
     texto = ""
+    metodo = "Sin texto"
 
     if nombre.endswith(".pdf"):
         try:
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
                 for page in pdf.pages:
                     texto += (page.extract_text() or "") + "\n"
+            if len(texto.strip()) >= 40:
+                return texto.strip(), "PDF digital"
         except Exception:
             texto = ""
 
-    if len(texto.strip()) < 40 and nombre.endswith((".png", ".jpg", ".jpeg")):
+        # Respaldo OCR para PDF escaneado (como "Image to PDF...pdf" de Metrosalud)
         try:
             reader = obtener_reader_ocr()
-            img = Image.open(io.BytesIO(raw)).convert("RGB")
-            img_proc = preprocesar_imagen_ocr(img)
-            # paragraph=False evita mezclar celdas de distintas columnas en una sola línea
-            result = reader.readtext(np.array(img_proc), detail=0, paragraph=False)
-            texto = "\n".join(result)
+            paginas_txt = []
+            with pdfplumber.open(io.BytesIO(raw)) as pdf:
+                for page in pdf.pages[:2]:
+                    pil_img = page.to_image(resolution=200).original.convert("RGB")
+                    t_pag, _ = ejecutar_ocr_imagen(pil_img, reader)
+                    paginas_txt.append(t_pag)
+            texto = "\n".join(paginas_txt).strip()
+            metodo = "PDF escaneado + OCR"
         except Exception:
             texto = ""
+            metodo = "PDF sin capa de texto"
+        return texto, metodo
 
-    return texto.strip()
+    if nombre.endswith((".png", ".jpg", ".jpeg")):
+        try:
+            reader = obtener_reader_ocr()
+            img = Image.open(io.BytesIO(raw))
+            img = ImageOps.exif_transpose(img).convert("RGB")
+            texto, metodo = ejecutar_ocr_imagen(img, reader)
+        except Exception:
+            texto = ""
+            metodo = "Error en OCR"
+
+    return texto.strip(), metodo
 
 
 def limpiar_nombre_ocr(nombre):
     if not nombre:
         return ""
-    # Cortar palabras pegadas típicas del OCR en tablas (Identlficaclón, CC, Edad, etc.)
     cortado = re.split(
-        r"(?:Ident[il1]f[il1]cac[il1][oó0]n|Tipo\s*Doc|Edad|Sexo|\bCC\b)",
+        r"(?:Ident[il1]f[il1]cac[il1][oó0]n|Tipo\s*Doc|Edad|Sexo|\bCC\b|\|)",
         nombre,
         flags=re.IGNORECASE,
     )[0]
@@ -269,43 +336,46 @@ def parsear_incapacidad(texto, df_usuarios=None):
     if df_usuarios is None:
         df_usuarios = pd.DataFrame()
 
-    def buscar(patrones):
+    def buscar(patrones, fuente=texto):
         for pat in patrones:
-            m = re.search(pat, texto, re.IGNORECASE)
+            m = re.search(pat, fuente, re.IGNORECASE)
             if m:
                 return m.group(1).strip()
         return ""
 
     t_up = texto.upper()
-
-    # Detección de formato
-    formato_detectado = "Genérico"
+    formato = "Genérico"
     if "VALLE SALUD" in t_up or "VALLESALUD" in t_up:
-        formato_detectado = "Valle Salud"
+        formato = "Valle Salud"
     elif "METROSALUD" in t_up or "ALIANZA MEDELLIN" in t_up:
-        formato_detectado = "Metrosalud / Savia Salud"
+        formato = "Metrosalud / Savia Salud"
     elif "SURAMERICANA" in t_up or "EPS SURA" in t_up:
-        formato_detectado = "EPS SURA"
+        formato = "EPS SURA"
     elif "DELAGENTE" in t_up or "COMFENALCO" in t_up:
-        formato_detectado = "EPS delagente / Comfenalco Valle"
+        formato = "EPS delagente / Comfenalco Valle"
 
-    # 1. Cédula: primero con regex, luego buscando coincidencia directa en hoja Usuarios
+    # Cortar antes de los datos del médico para evitar confundir cédulas
+    texto_paciente = re.split(
+        r"Profesional\s+(?:Responsable|que\s+Atiende)|INFORMACI[OÓ]N\s+DEL\s+PROFESIONAL|Firma\s+Med",
+        texto,
+        flags=re.IGNORECASE,
+    )[0]
+
     cedula_raw = buscar([
-        r"Tipo\s*Doc\s*[:\.]?\s*CC\s*No\.?\s*([\d\.]{6,13})",
-        r"Ident[il1]f[il1]cac[il1][oó0]n\s*[:\n]?\s*CC\s*([\d\.]{6,13})",
-        r"Documento\s*:\s*\|?\s*([\d\.]{6,13})",
+        r"Tipo\s*Doc\s*[:\.]?\s*(?:CC|CE|TI|PPT)\s*No\.?\s*([\d\.]{6,13})",
+        r"Ident[il1]f[il1]cac[il1][oó0]n\s*[:\n\|\s]*?(?:CC|CE|TI|PPT)?\s*([\d\.]{6,13})",
+        r"Documento\s*[:\|\s]+([\d\.]{6,13})",
         r"(?:CC|C\.C\.)\s*[-\s:\.]?\s*([\d\.]{6,13})",
-    ])
+    ], fuente=texto_paciente)
     cedula = limpiar_numero_doc(cedula_raw)
 
     trabajador = buscar_trabajador_por_cedula(cedula, df_usuarios)
     if not trabajador:
-        ced_bd = detectar_cedula_en_texto_con_bd(texto, df_usuarios)
+        ced_bd = detectar_cedula_en_texto_con_bd(texto_paciente, df_usuarios)
         if ced_bd:
             cedula = ced_bd
             trabajador = buscar_trabajador_por_cedula(ced_bd, df_usuarios)
 
-    # 2. Nombre, Cargo y Área (prioriza datos limpios de la hoja Usuarios)
     if trabajador:
         paciente = str(trabajador.get("NOMBRE COMPLETO", "")).strip().upper()
         cargo = str(trabajador.get("CARGO", "Mensajero")).strip()
@@ -313,36 +383,33 @@ def parsear_incapacidad(texto, df_usuarios=None):
         encontrado_en_bd = True
     else:
         paciente_raw = buscar([
-            r"Apellidos\s+y\s+Nombres\s*:\s*([A-ZÁÉÍÓÚÑ\s]{5,60})",
-            r"Paciente\s*[:\n]\s*([A-ZÁÉÍÓÚÑa-záéíóúñ\s]{5,60})",
+            r"Apellidos\s+y\s+Nombres\s*[:\|\s]+([A-ZÁÉÍÓÚÑ\s]{5,60})",
+            r"Paciente\s*[:\|\n\s]+([A-ZÁÉÍÓÚÑa-záéíóúñ\s]{5,60})",
             r"CC\s*[-\s]?\s*[\d\.]{6,12}\s+([A-ZÁÉÍÓÚÑ\s]{5,60})",
-        ])
+        ], fuente=texto_paciente)
         paciente = limpiar_nombre_ocr(paciente_raw)
         cargo = "Mensajero"
         area = "Operaciones / Mensajería"
         encontrado_en_bd = False
 
-    # 3. EPS
     eps = buscar([
-        r"Entidad\s+Promotora\s+de\s+Salud.*?:\s*([^\n]+)",
-        r"Entidad\s*:\s*([^\n]+)",
-        r"(COMFENALCO\s+VALLE\s+EPS|NUEVA\s+EPS|EPS\s+SANITAS|SANITAS|EPS\s+SURA|ALIANZA\s+MEDELLIN[^\n]*)",
-    ]).upper()
-    if not eps and formato_detectado == "EPS SURA":
+        r"Entidad\s+Promotora\s+de\s+Salud.*?:\s*([^\n\|]+)",
+        r"Entidad\s*:\s*([^\n\|]+)",
+        r"(COMFENALCO\s+VALLE\s+EPS|NUEVA\s+EPS|EPS\s+SANITAS|SANITAS|EPS\s+SURA|ALIANZA\s+MEDELLIN[^\n\|]*)",
+    ], fuente=texto_paciente).upper()
+    if not eps and formato == "EPS SURA":
         eps = "EPS SURA"
 
-    # 4. CIE-10
     cie10 = buscar([
-        r"Diagn[oó0]st[il1]co\s+pr[il1]nc[il1]pal\s*[:\n]?\s*([A-Z]\d{2,3}[A-Z0-9]?)",
-        r"\b([A-Z]\d{2}\d|[A-Z]\d{2}X)\b",
+        r"Diagn[oó0]st[il1]co\s+pr[il1]nc[il1]pal\s*[:\n\|\s]*([A-Z]\d{2,3}[A-Z0-9]?)",
+        r"\b([A-HJ-NP-Z]\d{2}[\dX])\b",
     ]).upper()
 
-    # 5. Causa / Origen -> Criterio Valentina
-    causa = buscar([r"Causa\s+[Qq]ue\s+[Mm]otiva\s+[Ll]a\s+[Aa]tenci[oó0]n\s*[:\n]?\s*([^\n]+)"])
+    causa = buscar([r"Causa\s+[Qq]ue\s+[Mm]otiva\s+[Ll]a\s+[Aa]tenci[oó0]n\s*[:\n\|\s]*([^\n\|]+)"])
     origen = buscar([
-        r"Presunto\s+[Oo]r[il1]gen\s*[:\n]?\s*([^\n]+)",
-        r"Origen\s+Incapacidad\s*[:\n]?\s*([^\n]+)",
-        r"Origen\s*[:\n]?\s*([^\n]+)",
+        r"Presunto\s+[Oo]r[il1]gen\s*[:\n\|\s]*([^\n\|]+)",
+        r"Origen\s+Incapacidad\s*[:\n\|\s]*([^\n\|]+)",
+        r"Origen\s*[:\n\|\s]*([^\n\|]+)",
     ])
 
     c_up = f"{causa} {origen}".upper()
@@ -356,31 +423,31 @@ def parsear_incapacidad(texto, df_usuarios=None):
     elif "LABORAL" in c_up and "ENFERMEDAD" in c_up:
         criterio = "E.L."
 
-    # 6. Prórroga / Clasificación
     prorroga_txt = buscar([
-        r"Pr[oó06]rr?[oó0]ga\??\s*[:\n\|]?\s*(SI|NO)",
-        r"Clas[il1]f[il1]cac[il1][oó0]n\s*[:\n]?\s*(INICIAL|PR[OÓ0]RROGA)",
+        r"Clas[il1]f[il1]cac[il1][oó0]n\s*[:\n\|\s]*(INICIAL|PR[OÓ0]RROGA)",
+        r"Pr[oó06]rr?[oó0]ga\??\s*[:\n\|\s]*(SI|SÍ|S1|NO)\b",
     ]).upper()
-    clasificacion = "PRÓRROGA" if prorroga_txt in ("SI", "PRORROGA", "PRÓRROGA") else "INICIAL"
+    if not prorroga_txt and re.search(r"Pr[oó06]rr?[oó0]ga\?", texto, re.IGNORECASE):
+        if re.search(r"(?:^|\n|\|)\s*(?:SI|SÍ)\s*(?:$|\n|\|)", texto, re.IGNORECASE):
+            prorroga_txt = "SI"
+    clasificacion = "PRÓRROGA" if prorroga_txt in ("SI", "SÍ", "S1", "PRORROGA", "PRÓRROGA") else "INICIAL"
 
-    # 7. Fechas (regex directo + respaldo tomando las fechas detectadas en el texto)
     f_ini_raw = buscar([
         r"Desde\s+([0-9]{1,2}[-\s\.a-z]+[0-9]{4})",
-        r"Fecha\s+de\s+[Ii]nicio\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
-        r"Fecha\s+[Ii]nicio\s*[:\n]?\s*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
-    ])
+        r"Fecha\s+de\s+[Ii]nicio\s*[:\n\|\s]*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+        r"Fecha\s+[Ii]nicio\s*[:\n\|\s]*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+    ], fuente=texto_paciente)
     f_fin_raw = buscar([
         r"Hasta\s+([0-9]{1,2}[-\s\.a-z]+[0-9]{4})",
-        r"Fecha\s+de\s+Terminaci[oó0]n\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
-        r"Fecha\s+[Ff]in\s*[:\n]?\s*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
-    ])
+        r"Fecha\s+de\s+Terminaci[oó0]n\s*[:\n\|\s]*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+        r"Fecha\s+[Ff]in\s*[:\n\|\s]*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+    ], fuente=texto_paciente)
 
     f_ini = normalizar_fecha(f_ini_raw)
     f_fin = normalizar_fecha(f_fin_raw)
 
-    # Respaldo: si falta alguna fecha, usar la lista de fechas únicas ordenadas
     if not f_ini or not f_fin:
-        todas = sorted(extraer_todas_las_fechas(texto))
+        todas = sorted(extraer_todas_las_fechas(texto_paciente))
         if len(todas) >= 2:
             if not f_ini:
                 f_ini = todas[-2]
@@ -389,15 +456,13 @@ def parsear_incapacidad(texto, df_usuarios=None):
         elif len(todas) == 1 and not f_ini:
             f_ini = todas[0]
 
-    # 8. Días
     dias = buscar([
-        r"Duraci[oó0]n\s*[:\n]?\s*\(\s*(\d+)\s*\)",
-        r"D[ií]as\s*[:\n]?\s*(\d{1,3})\b",
-        r"Duraci[oó0]n\s*[:\n]?\s*(\d{1,3})\b",
-    ])
+        r"Duraci[oó0]n\s*(?:D[ií]as)?\s*[:\n\|\s]*(?:[A-ZÁÉÍÓÚÑ]+\s*)?\(?\s*(\d{1,3})\s*\)?",
+        r"D[ií]as\s*[:\n\|\s]*(\d{1,3})\b",
+    ], fuente=texto_paciente)
 
     return {
-        "formato": formato_detectado,
+        "formato": formato,
         "paciente": paciente,
         "cedula": cedula,
         "cargo": cargo,
@@ -416,8 +481,7 @@ def parsear_incapacidad(texto, df_usuarios=None):
 
 def detectar_mes_indice(fecha_iso):
     try:
-        dt = datetime.strptime(fecha_iso, "%Y-%m-%d")
-        return dt.month - 1
+        return datetime.strptime(fecha_iso, "%Y-%m-%d").month - 1
     except Exception:
         return 0
 
@@ -530,22 +594,31 @@ with tab_carga:
         "fecha_final": "",
         "dias": "",
     }
+    texto_crudo = ""
+    metodo_lectura = ""
 
     if archivo:
         with st.spinner("Analizando documento..."):
-            texto = extraer_texto_archivo(archivo)
-            leidos = parsear_incapacidad(texto, df_usuarios_bd) if texto else {"legible": False}
+            texto_crudo, metodo_lectura = extraer_texto_archivo(archivo)
+            leidos = parsear_incapacidad(texto_crudo, df_usuarios_bd) if texto_crudo else {"legible": False}
         if not leidos.get("legible"):
             st.warning(
-                "No se pudo detectar claramente la información del documento (imagen borrosa, "
-                "marca de agua fuerte o poca luz). Por favor sube el PDF original, toma una foto más clara "
-                "o completa los campos manualmente."
+                f"No se pudo detectar claramente la información ({metodo_lectura}). "
+                "La imagen puede estar borrosa, con marca de agua fuerte o poca luz. "
+                "Sube el PDF original, toma una foto más clara o completa los campos manualmente."
             )
         else:
-            st.success(f"Documento leído correctamente (**Formato detectado: {leidos['formato']}**). Revisa y confirma antes de guardar.")
+            st.success(
+                f"Documento leído correctamente (**Formato:** {leidos['formato']} | **Motor:** {metodo_lectura}). "
+                "Revisa y confirma antes de guardar."
+            )
             if leidos.get("encontrado_en_bd"):
                 st.info(f"Trabajador encontrado en **Usuarios**: **{leidos['paciente']}** ({leidos['cargo']} — {leidos['area']}).")
             datos.update(leidos)
+
+        if rol in ("ADMIN", "GESTION_HUMANA") and texto_crudo:
+            with st.expander("🔍 Ver texto detectado (diagnóstico OCR)"):
+                st.text(texto_crudo)
 
     area_idx = AREAS_OPTS.index(datos["area"]) if datos["area"] in AREAS_OPTS else 0
     fecha_ref_mes = datos["fecha_inicial"] or datos["fecha_final"]
@@ -606,8 +679,9 @@ with tab_carga:
                     "cie10": f_cie.upper(),
                     "salario_base": f_salario,
                     "observaciones": f_obs,
+                    "operador": f"{nombre_u} ({rol})",
                 })
-                st.success(f"Registro guardado correctamente con ID **{nuevo_id}**.")
+                st.success(f"Registro guardado correctamente con ID **{nuevo_id}** y registrado en `Trazabilidad`.")
             except Exception as e:
                 st.error(f"Error al guardar en Google Sheets: {e}")
 
