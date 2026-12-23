@@ -24,7 +24,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Estilos institucionales SERGEM (Azul #1B3B6F y Rojo #C8102E)
 st.markdown("""
 <style>
     .sergem-banner {
@@ -77,10 +76,18 @@ MESES_LISTA = [
     "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"
 ]
 
+AREAS_OPTS = [
+    "Operaciones / Mensajería", "Administrativo", "Talento Humano", "SST",
+    "Logística / Bodega", "Comercial", "Tecnología / Datos", "Otras Áreas"
+]
+
+CRITERIOS_OPTS = ["A.T.", "A.T.T.", "E.L.", "A.C.-E.G.", "A.C.-E.G.-T"]
+
 
 # ========================
 # CONEXIÓN VÍA APPS SCRIPT
 # ========================
+@st.cache_data(ttl=120, show_spinner=False)
 def cargar_usuarios():
     r = requests.get(APPS_SCRIPT_URL, params={"accion": "usuarios"}, timeout=30)
     r.raise_for_status()
@@ -88,7 +95,7 @@ def cargar_usuarios():
     if len(valores) < 3:
         return pd.DataFrame()
     df = pd.DataFrame(valores[2:], columns=valores[1])
-    return df[df["CÉDULA / USUARIO"].str.strip() != ""]
+    return df[df["CÉDULA / USUARIO"].str.strip() != ""].copy()
 
 
 def cargar_incapacidades():
@@ -98,7 +105,7 @@ def cargar_incapacidades():
     if len(valores) < 3:
         return pd.DataFrame()
     df = pd.DataFrame(valores[2:], columns=valores[1])
-    return df[df["ID"].str.strip() != ""]
+    return df[df["ID"].str.strip() != ""].copy()
 
 
 def guardar_incapacidad(registro):
@@ -114,6 +121,37 @@ def guardar_incapacidad(registro):
     return res["id"]
 
 
+def limpiar_numero_doc(doc_str):
+    return re.sub(r"[^\d]", "", str(doc_str or ""))
+
+
+def buscar_trabajador_por_cedula(cedula, df_usuarios):
+    """Busca un trabajador en la hoja Usuarios usando la cédula limpia."""
+    ced_limpia = limpiar_numero_doc(cedula)
+    if not ced_limpia or df_usuarios.empty:
+        return None
+    col_doc = df_usuarios["CÉDULA / USUARIO"].astype(str).apply(limpiar_numero_doc)
+    match = df_usuarios[col_doc == ced_limpia]
+    if match.empty:
+        return None
+    return match.iloc[0].to_dict()
+
+
+def detectar_cedula_en_texto_con_bd(texto, df_usuarios):
+    """
+    Si el regex no capturó la cédula por ruido OCR, busca cualquiera de las
+    cédulas reales registradas en la hoja Usuarios dentro del texto extraído.
+    """
+    if not texto or df_usuarios.empty:
+        return ""
+    solo_digitos_texto = re.sub(r"[\.\s\-]", "", texto)
+    for _, row in df_usuarios.iterrows():
+        ced = limpiar_numero_doc(row.get("CÉDULA / USUARIO", ""))
+        if len(ced) >= 6 and ced in solo_digitos_texto:
+            return ced
+    return ""
+
+
 # ========================
 # LECTOR ÓPTICO MULTI-FORMATO
 # ========================
@@ -123,38 +161,68 @@ def normalizar_fecha(texto_fecha):
         return ""
     s = texto_fecha.strip().lower().replace(".", "")
 
-    # 1. dd/mm/yyyy o dd-mm-yyyy (delagente / SURA cabecera)
+    # 1. dd/mm/yyyy o dd-mm-yyyy
     m = re.search(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", s)
     if m:
         d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if 1 <= mo <= 12 and 1 <= d <= 31:
             return f"{y:04d}-{mo:02d}-{d:02d}"
 
-    # 2. dd-dic-2026 (Valle Salud)
+    # 2. dd-dic-2026
     m = re.search(r"(\d{1,2})[-\s]+([a-z]+)[-\s]+(\d{4})", s)
     if m and m.group(2) in MESES_NUM:
         return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(2)]:02d}-{int(m.group(1)):02d}"
 
-    # 3. Nov 14/2026 (Metrosalud)
+    # 3. Nov 14/2026
     m = re.search(r"([a-z]+)\s*(\d{1,2})/(\d{4})", s)
     if m and m.group(1) in MESES_NUM:
         return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(1)]:02d}-{int(m.group(2)):02d}"
 
-    # 4. MARTES 01 DE DICIEMBRE DE 2026 (SURA)
+    # 4. MARTES 01 DE DICIEMBRE DE 2026
     m = re.search(r"(\d{1,2})\s+de\s+([a-z]+)\s+de\s+(\d{4})", s)
     if m and m.group(2) in MESES_NUM:
         return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(2)]:02d}-{int(m.group(1)):02d}"
 
-    return texto_fecha.strip()
+    return ""
+
+
+def extraer_todas_las_fechas(texto):
+    """Extrae y normaliza todas las fechas únicas encontradas en el texto."""
+    patrones = [
+        r"\b\d{1,2}[/-]\d{1,2}[/-]20\d{2}\b",
+        r"\b\d{1,2}[-\s]+(?:ene|feb|mar|abr|may|jun|jul|ago|sep|sept|oct|nov|dic)[a-z\.]*[-\s]+20\d{2}\b",
+        r"\b(?:ene|feb|mar|abr|may|jun|jul|ago|sep|sept|oct|nov|dic)[a-z\.]*\s*\d{1,2}/20\d{2}\b",
+        r"\b\d{1,2}\s+de\s+(?:enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)\s+de\s+20\d{2}\b",
+    ]
+    encontradas = []
+    for pat in patrones:
+        for m in re.finditer(pat, texto, re.IGNORECASE):
+            iso = normalizar_fecha(m.group(0))
+            if iso and iso not in encontradas:
+                encontradas.append(iso)
+    return encontradas
 
 
 def preprocesar_imagen_ocr(img):
-    """Mejora contraste y reduce marcas de agua/sombras para EasyOCR."""
+    """Mejora contraste, nitidez y tamaño para fotos de celular / marcas de agua."""
+    # Redimensionar si es demasiado grande para mejorar velocidad sin perder lectura
+    max_lado = 1800
+    w, h = img.size
+    if max(w, h) > max_lado:
+        escala = max_lado / float(max(w, h))
+        img = img.resize((int(w * escala), int(h * escala)), Image.LANCZOS)
+
     gray = ImageOps.grayscale(img)
     gray = ImageOps.autocontrast(gray, cutoff=2)
-    gray = ImageEnhance.Contrast(gray).enhance(1.6)
-    gray = ImageEnhance.Sharpness(gray).enhance(1.5)
+    gray = ImageEnhance.Contrast(gray).enhance(1.5)
+    gray = ImageEnhance.Sharpness(gray).enhance(1.4)
     return gray.convert("RGB")
+
+
+@st.cache_resource(show_spinner=False)
+def obtener_reader_ocr():
+    import easyocr
+    return easyocr.Reader(["es"], gpu=False)
 
 
 def extraer_texto_archivo(uploaded_file):
@@ -172,11 +240,11 @@ def extraer_texto_archivo(uploaded_file):
 
     if len(texto.strip()) < 40 and nombre.endswith((".png", ".jpg", ".jpeg")):
         try:
-            import easyocr
-            reader = easyocr.Reader(["es"], gpu=False)
+            reader = obtener_reader_ocr()
             img = Image.open(io.BytesIO(raw)).convert("RGB")
             img_proc = preprocesar_imagen_ocr(img)
-            result = reader.readtext(np.array(img_proc), detail=0, paragraph=True)
+            # paragraph=False evita mezclar celdas de distintas columnas en una sola línea
+            result = reader.readtext(np.array(img_proc), detail=0, paragraph=False)
             texto = "\n".join(result)
         except Exception:
             texto = ""
@@ -184,11 +252,23 @@ def extraer_texto_archivo(uploaded_file):
     return texto.strip()
 
 
-def limpiar_numero_doc(doc_str):
-    return re.sub(r"[^\d]", "", doc_str or "")
+def limpiar_nombre_ocr(nombre):
+    if not nombre:
+        return ""
+    # Cortar palabras pegadas típicas del OCR en tablas (Identlficaclón, CC, Edad, etc.)
+    cortado = re.split(
+        r"(?:Ident[il1]f[il1]cac[il1][oó0]n|Tipo\s*Doc|Edad|Sexo|\bCC\b)",
+        nombre,
+        flags=re.IGNORECASE,
+    )[0]
+    cortado = re.sub(r"[^A-ZÁÉÍÓÚÑa-záéíóúñ\s]", " ", cortado)
+    return re.sub(r"\s+", " ", cortado).strip().upper()
 
 
-def parsear_incapacidad(texto):
+def parsear_incapacidad(texto, df_usuarios=None):
+    if df_usuarios is None:
+        df_usuarios = pd.DataFrame()
+
     def buscar(patrones):
         for pat in patrones:
             m = re.search(pat, texto, re.IGNORECASE)
@@ -204,51 +284,63 @@ def parsear_incapacidad(texto):
         formato_detectado = "Valle Salud"
     elif "METROSALUD" in t_up or "ALIANZA MEDELLIN" in t_up:
         formato_detectado = "Metrosalud / Savia Salud"
-    elif "EPS SURAMERICANA" in t_up or "EPS SURA" in t_up:
+    elif "SURAMERICANA" in t_up or "EPS SURA" in t_up:
         formato_detectado = "EPS SURA"
-    elif "DELAGENTE" in t_up or "COMFENALCO VALLE" in t_up:
+    elif "DELAGENTE" in t_up or "COMFENALCO" in t_up:
         formato_detectado = "EPS delagente / Comfenalco Valle"
 
-    # Nombre del paciente
-    paciente = buscar([
-        r"Apellidos y Nombres:\s*([A-ZÁÉÍÓÚÑ\s]{5,60})",
-        r"Paciente\s*[:\n]?\s*([A-ZÁÉÍÓÚÑ\s]{5,60})",
-        r"CC\s*[-\s]?\s*[\d\.]{6,12}\s+([A-ZÁÉÍÓÚÑ\s]{5,60})",
-    ])
-    paciente = re.sub(r"\s+(Edad|Identificaci[oó]n|Tipo\s+Doc|Sexo).*", "", paciente, flags=re.IGNORECASE).strip()
-
-    # Cédula
+    # 1. Cédula: primero con regex, luego buscando coincidencia directa en hoja Usuarios
     cedula_raw = buscar([
-        r"Tipo Doc:\s*CC\s*No\.?\s*([\d\.]{6,13})",
-        r"Identificaci[oó]n\s*[:\n]?\s*CC\s*([\d\.]{6,13})",
-        r"Documento:\s*\|\s*([\d\.]{6,13})",
-        r"Documento:\s*([\d\.]{6,13})",
-        r"(?:CC|C\.C\.)\s*[-\s:]?\s*([\d\.]{6,13})",
+        r"Tipo\s*Doc\s*[:\.]?\s*CC\s*No\.?\s*([\d\.]{6,13})",
+        r"Ident[il1]f[il1]cac[il1][oó0]n\s*[:\n]?\s*CC\s*([\d\.]{6,13})",
+        r"Documento\s*:\s*\|?\s*([\d\.]{6,13})",
+        r"(?:CC|C\.C\.)\s*[-\s:\.]?\s*([\d\.]{6,13})",
     ])
     cedula = limpiar_numero_doc(cedula_raw)
 
-    # EPS
+    trabajador = buscar_trabajador_por_cedula(cedula, df_usuarios)
+    if not trabajador:
+        ced_bd = detectar_cedula_en_texto_con_bd(texto, df_usuarios)
+        if ced_bd:
+            cedula = ced_bd
+            trabajador = buscar_trabajador_por_cedula(ced_bd, df_usuarios)
+
+    # 2. Nombre, Cargo y Área (prioriza datos limpios de la hoja Usuarios)
+    if trabajador:
+        paciente = str(trabajador.get("NOMBRE COMPLETO", "")).strip().upper()
+        cargo = str(trabajador.get("CARGO", "Mensajero")).strip()
+        area = str(trabajador.get("ÁREA", "Operaciones / Mensajería")).strip()
+        encontrado_en_bd = True
+    else:
+        paciente_raw = buscar([
+            r"Apellidos\s+y\s+Nombres\s*:\s*([A-ZÁÉÍÓÚÑ\s]{5,60})",
+            r"Paciente\s*[:\n]\s*([A-ZÁÉÍÓÚÑa-záéíóúñ\s]{5,60})",
+            r"CC\s*[-\s]?\s*[\d\.]{6,12}\s+([A-ZÁÉÍÓÚÑ\s]{5,60})",
+        ])
+        paciente = limpiar_nombre_ocr(paciente_raw)
+        cargo = "Mensajero"
+        area = "Operaciones / Mensajería"
+        encontrado_en_bd = False
+
+    # 3. EPS
     eps = buscar([
-        r"Entidad Promotora de Salud.*?:\s*([^\n]+)",
-        r"Entidad:\s*([^\n]+)",
-        r"EPS\s*[:\n]?\s*(COMFENALCO VALLE EPS|NUEVA EPS|EPS SANITAS|SANITAS|EPS SURA|SURA|ALIANZA MEDELLIN[^\n]*)",
-        r"(COMFENALCO VALLE EPS|NUEVA EPS|EPS SANITAS|ALIANZA MEDELLIN ANTIOQUIA EPS SAS)",
-    ])
+        r"Entidad\s+Promotora\s+de\s+Salud.*?:\s*([^\n]+)",
+        r"Entidad\s*:\s*([^\n]+)",
+        r"(COMFENALCO\s+VALLE\s+EPS|NUEVA\s+EPS|EPS\s+SANITAS|SANITAS|EPS\s+SURA|ALIANZA\s+MEDELLIN[^\n]*)",
+    ]).upper()
     if not eps and formato_detectado == "EPS SURA":
         eps = "EPS SURA"
 
-    # CIE-10
+    # 4. CIE-10
     cie10 = buscar([
-        r"Diagn[oó]stico\s+principal\s*[:\n]?\s*([A-Z]\d{2,3}[A-Z0-9]?)",
+        r"Diagn[oó0]st[il1]co\s+pr[il1]nc[il1]pal\s*[:\n]?\s*([A-Z]\d{2,3}[A-Z0-9]?)",
         r"\b([A-Z]\d{2}\d|[A-Z]\d{2}X)\b",
     ]).upper()
 
-    # Causa / Origen -> Criterio Valentina
-    causa = buscar([
-        r"Causa\s+[Qq]ue\s+[Mm]otiva\s+[Ll]a\s+[Aa]tenci[oó]n\s*[:\n]?\s*([^\n]+)",
-    ])
+    # 5. Causa / Origen -> Criterio Valentina
+    causa = buscar([r"Causa\s+[Qq]ue\s+[Mm]otiva\s+[Ll]a\s+[Aa]tenci[oó0]n\s*[:\n]?\s*([^\n]+)"])
     origen = buscar([
-        r"Presunto\s+[Oo]rigen\s*[:\n]?\s*([^\n]+)",
+        r"Presunto\s+[Oo]r[il1]gen\s*[:\n]?\s*([^\n]+)",
         r"Origen\s+Incapacidad\s*[:\n]?\s*([^\n]+)",
         r"Origen\s*[:\n]?\s*([^\n]+)",
     ])
@@ -264,39 +356,53 @@ def parsear_incapacidad(texto):
     elif "LABORAL" in c_up and "ENFERMEDAD" in c_up:
         criterio = "E.L."
 
-    # Prórroga / Clasificación
+    # 6. Prórroga / Clasificación
     prorroga_txt = buscar([
-        r"Pr[oó]rroga\??\s*[:\n]?\s*(SI|NO)",
-        r"Clasificaci[oó]n\s*[:\n]?\s*(INICIAL|PR[OÓ]RROGA)",
+        r"Pr[oó06]rr?[oó0]ga\??\s*[:\n\|]?\s*(SI|NO)",
+        r"Clas[il1]f[il1]cac[il1][oó0]n\s*[:\n]?\s*(INICIAL|PR[OÓ0]RROGA)",
     ]).upper()
     clasificacion = "PRÓRROGA" if prorroga_txt in ("SI", "PRORROGA", "PRÓRROGA") else "INICIAL"
 
-    # Fechas
+    # 7. Fechas (regex directo + respaldo tomando las fechas detectadas en el texto)
     f_ini_raw = buscar([
         r"Desde\s+([0-9]{1,2}[-\s\.a-z]+[0-9]{4})",
-        r"Fecha\s+de\s+Inicio\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+        r"Fecha\s+de\s+[Ii]nicio\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
         r"Fecha\s+[Ii]nicio\s*[:\n]?\s*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
     ])
     f_fin_raw = buscar([
         r"Hasta\s+([0-9]{1,2}[-\s\.a-z]+[0-9]{4})",
-        r"Fecha\s+de\s+Terminaci[oó]n\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+        r"Fecha\s+de\s+Terminaci[oó0]n\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
         r"Fecha\s+[Ff]in\s*[:\n]?\s*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
     ])
 
     f_ini = normalizar_fecha(f_ini_raw)
     f_fin = normalizar_fecha(f_fin_raw)
 
-    # Días
+    # Respaldo: si falta alguna fecha, usar la lista de fechas únicas ordenadas
+    if not f_ini or not f_fin:
+        todas = sorted(extraer_todas_las_fechas(texto))
+        if len(todas) >= 2:
+            if not f_ini:
+                f_ini = todas[-2]
+            if not f_fin:
+                f_fin = todas[-1]
+        elif len(todas) == 1 and not f_ini:
+            f_ini = todas[0]
+
+    # 8. Días
     dias = buscar([
-        r"Duraci[oó]n\s*[:\n]?\s*\(\s*(\d+)\s*\)",
+        r"Duraci[oó0]n\s*[:\n]?\s*\(\s*(\d+)\s*\)",
         r"D[ií]as\s*[:\n]?\s*(\d{1,3})\b",
-        r"Duraci[oó]n\s*[:\n]?\s*(\d{1,3})\b",
+        r"Duraci[oó0]n\s*[:\n]?\s*(\d{1,3})\b",
     ])
 
     return {
         "formato": formato_detectado,
         "paciente": paciente,
         "cedula": cedula,
+        "cargo": cargo,
+        "area": area,
+        "encontrado_en_bd": encontrado_en_bd,
         "eps": eps,
         "cie10": cie10,
         "criterio": criterio,
@@ -304,7 +410,7 @@ def parsear_incapacidad(texto):
         "dias": dias,
         "fecha_inicial": f_ini,
         "fecha_final": f_fin,
-        "legible": bool(cedula or cie10 or f_ini),
+        "legible": bool(cedula or cie10 or f_ini or f_fin),
     }
 
 
@@ -368,6 +474,11 @@ rol = user.get("ROL", "COLABORADOR").strip().upper()
 nombre_u = user.get("NOMBRE COMPLETO", "")
 cedula_u = user.get("CÉDULA / USUARIO", "")
 
+try:
+    df_usuarios_bd = cargar_usuarios()
+except Exception:
+    df_usuarios_bd = pd.DataFrame()
+
 with st.sidebar:
     if os.path.exists(LOGO_PATH):
         st.image(LOGO_PATH, use_container_width=True)
@@ -408,6 +519,9 @@ with tab_carga:
         "formato": "",
         "paciente": nombre_u if rol == "COLABORADOR" else "",
         "cedula": cedula_u if rol == "COLABORADOR" else "",
+        "cargo": user.get("CARGO", "Mensajero") if rol == "COLABORADOR" else "Mensajero",
+        "area": user.get("ÁREA", "Operaciones / Mensajería") if rol == "COLABORADOR" else "Operaciones / Mensajería",
+        "encontrado_en_bd": False,
         "eps": "",
         "cie10": "",
         "criterio": "A.C.-E.G.",
@@ -420,7 +534,7 @@ with tab_carga:
     if archivo:
         with st.spinner("Analizando documento..."):
             texto = extraer_texto_archivo(archivo)
-            leidos = parsear_incapacidad(texto) if texto else {"legible": False}
+            leidos = parsear_incapacidad(texto, df_usuarios_bd) if texto else {"legible": False}
         if not leidos.get("legible"):
             st.warning(
                 "No se pudo detectar claramente la información del documento (imagen borrosa, "
@@ -429,13 +543,12 @@ with tab_carga:
             )
         else:
             st.success(f"Documento leído correctamente (**Formato detectado: {leidos['formato']}**). Revisa y confirma antes de guardar.")
+            if leidos.get("encontrado_en_bd"):
+                st.info(f"Trabajador encontrado en **Usuarios**: **{leidos['paciente']}** ({leidos['cargo']} — {leidos['area']}).")
             datos.update(leidos)
 
-    criterios_opts = ["A.T.", "A.T.T.", "E.L.", "A.C.-E.G.", "A.C.-E.G.-T"]
-    areas_opts = [
-        "Operaciones / Mensajería", "Administrativo", "Talento Humano", "SST",
-        "Logística / Bodega", "Comercial", "Tecnología / Datos", "Otras Áreas"
-    ]
+    area_idx = AREAS_OPTS.index(datos["area"]) if datos["area"] in AREAS_OPTS else 0
+    fecha_ref_mes = datos["fecha_inicial"] or datos["fecha_final"]
 
     with st.form("form_guardar_incapacidad"):
         c1, c2, c3 = st.columns(3)
@@ -446,24 +559,24 @@ with tab_carga:
         c4, c5, c6 = st.columns(3)
         f_criterio = c4.selectbox(
             "Tipo de Evento",
-            criterios_opts,
-            index=criterios_opts.index(datos["criterio"]) if datos["criterio"] in criterios_opts else 3
+            CRITERIOS_OPTS,
+            index=CRITERIOS_OPTS.index(datos["criterio"]) if datos["criterio"] in CRITERIOS_OPTS else 3,
         )
         f_cie = c5.text_input("Código CIE-10", value=datos["cie10"])
         f_clasif = c6.selectbox(
             "Clasificación",
             ["INICIAL", "PRÓRROGA"],
-            index=1 if datos["clasificacion"] == "PRÓRROGA" else 0
+            index=1 if datos["clasificacion"] == "PRÓRROGA" else 0,
         )
 
         c7, c8, c9 = st.columns(3)
         f_ini = c7.text_input("Fecha Inicial (YYYY-MM-DD)", value=datos["fecha_inicial"])
         f_fin = c8.text_input("Fecha Final (YYYY-MM-DD)", value=datos["fecha_final"])
-        f_mes = c9.selectbox("Mes del Evento", MESES_LISTA, index=detectar_mes_indice(datos["fecha_inicial"]))
+        f_mes = c9.selectbox("Mes del Evento", MESES_LISTA, index=detectar_mes_indice(fecha_ref_mes))
 
         c10, c11, c12 = st.columns(3)
-        f_cargo = c10.text_input("Cargo", value=user.get("CARGO", "Mensajero"))
-        f_area = c11.selectbox("Área", areas_opts)
+        f_cargo = c10.text_input("Cargo", value=datos["cargo"])
+        f_area = c11.selectbox("Área", AREAS_OPTS, index=area_idx)
         f_ciudad = c12.text_input("Ciudad", value="Cali")
 
         c13, c14 = st.columns([1, 2])
@@ -479,7 +592,7 @@ with tab_carga:
             try:
                 nuevo_id = guardar_incapacidad({
                     "mes": f_mes,
-                    "cedula": f_cedula,
+                    "cedula": limpiar_numero_doc(f_cedula),
                     "paciente": f_nombre.upper(),
                     "cargo": f_cargo,
                     "area": f_area,
@@ -513,7 +626,11 @@ if rol in ("ADMIN", "GESTION_HUMANA", "GERENCIA"):
 
 if rol in ("ADMIN", "GESTION_HUMANA"):
     with tabs[2]:
-        st.subheader("Usuarios Registrados en Google Sheets")
+        col_t, col_b = st.columns([3, 1])
+        col_t.subheader("Usuarios Registrados en Google Sheets")
+        if col_b.button("🔄 Actualizar lista"):
+            cargar_usuarios.clear()
+            st.rerun()
         try:
             df_u = cargar_usuarios()
             cols_ver = [c for c in df_u.columns if c != "CONTRASEÑA"]
