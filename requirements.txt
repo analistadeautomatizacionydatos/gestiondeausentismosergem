@@ -4,5 +4,4 @@ Pillow
 easyocr
 numpy
 pandas
-gspread
-google-auth
+requests
