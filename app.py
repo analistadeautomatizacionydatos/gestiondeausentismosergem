@@ -1,6 +1,9 @@
+import gc
+import hashlib
 import io
 import os
 import re
+import shutil
 from datetime import datetime
 
 import numpy as np
@@ -26,6 +29,10 @@ st.set_page_config(
 
 st.markdown("""
 <style>
+    .block-container {
+        padding-top: 2.8rem !important;
+        padding-bottom: 2rem !important;
+    }
     .sergem-banner {
         background: linear-gradient(90deg, #1B3B6F 0%, #2C5282 100%);
         padding: 16px 22px;
@@ -36,7 +43,8 @@ st.markdown("""
     }
     .sergem-banner h2 {
         margin: 0;
-        font-size: 1.45rem;
+        font-size: 1.4rem;
+        line-height: 1.3;
         color: white;
     }
     .sergem-banner p {
@@ -83,11 +91,33 @@ AREAS_OPTS = [
 
 CRITERIOS_OPTS = ["A.T.", "A.T.T.", "E.L.", "A.C.-E.G.", "A.C.-E.G.-T"]
 
+CIUDADES_CONOCIDAS = [
+    ("MEDELLIN", "Medellín"),
+    ("MEDELLÍN", "Medellín"),
+    ("SANTIAGO DE CALI", "Cali"),
+    ("CALI", "Cali"),
+    ("YUMBO", "Yumbo"),
+    ("ENVIGADO", "Envigado"),
+    ("MANIZALES", "Manizales"),
+    ("BOGOTA", "Bogotá"),
+    ("BOGOTÁ", "Bogotá"),
+    ("BARRANQUILLA", "Barranquilla"),
+    ("BUENAVENTURA", "Buenaventura"),
+    ("PALMIRA", "Palmira"),
+    ("JAMUNDI", "Jamundí"),
+    ("JAMUNDÍ", "Jamundí"),
+    ("PEREIRA", "Pereira"),
+    ("CARTAGENA", "Cartagena"),
+    ("ITAGUI", "Itagüí"),
+    ("ITAGÜÍ", "Itagüí"),
+    ("BELLO", "Bello"),
+]
+
 
 # ========================
-# CONEXIÓN VÍA APPS SCRIPT
+# CONEXIÓN VÍA APPS SCRIPT (CON CACHÉ PARA BAJO CONSUMO)
 # ========================
-@st.cache_data(ttl=120, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def cargar_usuarios():
     r = requests.get(APPS_SCRIPT_URL, params={"accion": "usuarios"}, timeout=30)
     r.raise_for_status()
@@ -98,6 +128,7 @@ def cargar_usuarios():
     return df[df["CÉDULA / USUARIO"].str.strip() != ""].copy()
 
 
+@st.cache_data(ttl=120, show_spinner=False)
 def cargar_incapacidades():
     r = requests.get(APPS_SCRIPT_URL, params={"accion": "incapacidades"}, timeout=30)
     r.raise_for_status()
@@ -146,7 +177,7 @@ def detectar_cedula_en_texto_con_bd(texto, df_usuarios):
 
 
 # ========================
-# LECTOR ÓPTICO MEJORADO
+# LECTOR ÓPTICO DE BAJO CONSUMO
 # ========================
 def normalizar_fecha(texto_fecha):
     if not texto_fecha:
@@ -190,7 +221,7 @@ def extraer_todas_las_fechas(texto):
     return encontradas
 
 
-def redimensionar_imagen(img, max_lado=1800):
+def redimensionar_imagen(img, max_lado=1400):
     w, h = img.size
     if max(w, h) > max_lado:
         escala = max_lado / float(max(w, h))
@@ -199,29 +230,78 @@ def redimensionar_imagen(img, max_lado=1800):
 
 
 def preprocesar_pasada_1(img):
-    """Escala de grises con autocontraste y nitidez."""
-    img = redimensionar_imagen(img)
-    gray = ImageOps.grayscale(img)
+    """Escala de grises con autocontraste y nitidez (tamaño controlado para ahorrar RAM)."""
+    img_r = redimensionar_imagen(img, max_lado=1400)
+    gray = ImageOps.grayscale(img_r)
     gray = ImageOps.autocontrast(gray, cutoff=2)
     gray = ImageEnhance.Contrast(gray).enhance(1.6)
-    gray = ImageEnhance.Sharpness(gray).enhance(1.5)
-    return gray.convert("RGB")
+    gray = ImageEnhance.Sharpness(gray).enhance(1.4)
+    return gray
 
 
 def preprocesar_pasada_2_sin_sombra(img):
     """Aplanado de fondo para atenuar sombras y marcas de agua claras (ej. EPS SURA)."""
-    img = redimensionar_imagen(img)
-    gray = ImageOps.grayscale(img)
-    fondo = gray.filter(ImageFilter.GaussianBlur(radius=25))
+    img_r = redimensionar_imagen(img, max_lado=1400)
+    gray = ImageOps.grayscale(img_r)
+    fondo = gray.filter(ImageFilter.GaussianBlur(radius=21))
     arr_g = np.asarray(gray, dtype=np.float32)
     arr_f = np.asarray(fondo, dtype=np.float32) + 1.0
     norm = np.clip((arr_g / arr_f) * 235.0, 0, 255).astype(np.uint8)
     norm = np.where(norm > 188, 255, norm).astype(np.uint8)
-    return Image.fromarray(norm, mode="L").convert("RGB")
+    out = Image.fromarray(norm, mode="L")
+    del arr_g, arr_f, norm, fondo
+    return out
+
+
+def tesseract_disponible():
+    if not shutil.which("tesseract"):
+        return False
+    try:
+        import pytesseract  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def ocr_con_tesseract(img_gray):
+    """Motor liviano (sin PyTorch): usa pytesseract preservando el orden por filas."""
+    import pytesseract
+
+    try:
+        data = pytesseract.image_to_data(
+            img_gray,
+            lang="spa",
+            config="--oem 3 --psm 6",
+            output_type=pytesseract.Output.DICT,
+        )
+    except Exception:
+        data = pytesseract.image_to_data(
+            img_gray,
+            config="--oem 3 --psm 6",
+            output_type=pytesseract.Output.DICT,
+        )
+
+    lineas = {}
+    for i in range(len(data["text"])):
+        txt = (data["text"][i] or "").strip()
+        try:
+            conf = float(data["conf"][i])
+        except Exception:
+            conf = -1.0
+        if not txt or conf < 20:
+            continue
+        clave = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
+        lineas.setdefault(clave, []).append((int(data["left"][i]), int(data["top"][i]), txt))
+
+    filas = []
+    for clave in sorted(lineas.keys(), key=lambda k: min(it[1] for it in lineas[k])):
+        tokens = sorted(lineas[clave], key=lambda it: it[0])
+        filas.append(" ".join(t[2] for t in tokens))
+    return "\n".join(filas).strip()
 
 
 def agrupar_detecciones_por_fila(resultados_ocr):
-    """Reconstruye filas horizontales usando coordenadas Y/X para conservar el orden de las tablas."""
+    """Reconstruye filas horizontales usando coordenadas Y/X de EasyOCR."""
     if not resultados_ocr:
         return ""
     items = []
@@ -259,49 +339,92 @@ def agrupar_detecciones_por_fila(resultados_ocr):
 
 
 @st.cache_resource(show_spinner=False)
-def obtener_reader_ocr():
+def obtener_reader_easyocr():
     import easyocr
-    return easyocr.Reader(["es"], gpu=False)
+    # Solo se carga si Tesseract no está instalado y llega una imagen o PDF escaneado
+    return easyocr.Reader(["es"], gpu=False, verbose=False)
 
 
-def ejecutar_ocr_imagen(img, reader):
-    res1 = reader.readtext(np.array(preprocesar_pasada_1(img)), detail=1, paragraph=False)
-    texto1 = agrupar_detecciones_por_fila(res1)
-    if len(texto1) < 120 or not re.search(r"\b\d{6,11}\b", re.sub(r"[\.\s]", "", texto1)):
-        res2 = reader.readtext(np.array(preprocesar_pasada_2_sin_sombra(img)), detail=1, paragraph=False)
-        texto2 = agrupar_detecciones_por_fila(res2)
+def ocr_suficiente(texto):
+    """Evita la 2ª pasada si la 1ª ya detectó cédula y fecha."""
+    if len(texto) < 120:
+        return False
+    tiene_doc = bool(re.search(r"\b\d{6,11}\b", re.sub(r"[\.\s]", "", texto)))
+    tiene_fecha = bool(extraer_todas_las_fechas(texto))
+    return tiene_doc and tiene_fecha
+
+
+def ejecutar_ocr_imagen(img):
+    """Prioriza Tesseract (bajo consumo); si no está instalado, usa EasyOCR limitado."""
+    if tesseract_disponible():
+        img1 = preprocesar_pasada_1(img)
+        texto1 = ocr_con_tesseract(img1)
+        del img1
+        if ocr_suficiente(texto1):
+            gc.collect()
+            return texto1, "Tesseract OCR (bajo consumo)"
+
+        img2 = preprocesar_pasada_2_sin_sombra(img)
+        texto2 = ocr_con_tesseract(img2)
+        del img2
+        gc.collect()
         if len(texto2) > len(texto1):
-            return texto2, "OCR (2ª pasada anti-sombra)"
-    return texto1, "OCR (1ª pasada)"
+            return texto2, "Tesseract OCR (anti-sombra)"
+        return texto1, "Tesseract OCR (bajo consumo)"
+
+    reader = obtener_reader_easyocr()
+    img1 = preprocesar_pasada_1(img).convert("RGB")
+    arr1 = np.array(img1)
+    res1 = reader.readtext(arr1, detail=1, paragraph=False, canvas_size=1280, mag_ratio=1.0, batch_size=1)
+    texto1 = agrupar_detecciones_por_fila(res1)
+    del img1, arr1, res1
+
+    if ocr_suficiente(texto1):
+        gc.collect()
+        return texto1, "EasyOCR optimizado (1ª pasada)"
+
+    img2 = preprocesar_pasada_2_sin_sombra(img).convert("RGB")
+    arr2 = np.array(img2)
+    res2 = reader.readtext(arr2, detail=1, paragraph=False, canvas_size=1280, mag_ratio=1.0, batch_size=1)
+    texto2 = agrupar_detecciones_por_fila(res2)
+    del img2, arr2, res2
+    gc.collect()
+
+    if len(texto2) > len(texto1):
+        return texto2, "EasyOCR optimizado (anti-sombra)"
+    return texto1, "EasyOCR optimizado (1ª pasada)"
 
 
-def extraer_texto_archivo(uploaded_file):
-    nombre = uploaded_file.name.lower()
-    raw = uploaded_file.read()
+def extraer_texto_bytes(nombre_archivo, raw):
+    nombre = nombre_archivo.lower()
     texto = ""
     metodo = "Sin texto"
 
     if nombre.endswith(".pdf"):
         try:
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
-                for page in pdf.pages:
+                for page in pdf.pages[:2]:
                     texto += (page.extract_text() or "") + "\n"
             if len(texto.strip()) >= 40:
-                return texto.strip(), "PDF digital"
+                return texto.strip(), "PDF digital (sin consumo OCR)"
         except Exception:
             texto = ""
 
-        # Respaldo OCR para PDF escaneado (como "Image to PDF...pdf" de Metrosalud)
         try:
-            reader = obtener_reader_ocr()
-            paginas_txt = []
             with pdfplumber.open(io.BytesIO(raw)) as pdf:
-                for page in pdf.pages[:2]:
-                    pil_img = page.to_image(resolution=200).original.convert("RGB")
-                    t_pag, _ = ejecutar_ocr_imagen(pil_img, reader)
-                    paginas_txt.append(t_pag)
-            texto = "\n".join(paginas_txt).strip()
-            metodo = "PDF escaneado + OCR"
+                total_pags = min(len(pdf.pages), 2)
+                partes = []
+                motor_usado = "OCR"
+                for idx in range(total_pags):
+                    pil_img = pdf.pages[idx].to_image(resolution=150).original.convert("RGB")
+                    t_pag, motor_usado = ejecutar_ocr_imagen(pil_img)
+                    del pil_img
+                    partes.append(t_pag)
+                    if ocr_suficiente(t_pag):
+                        break
+            texto = "\n".join(partes).strip()
+            metodo = f"PDF escaneado + {motor_usado}"
+            gc.collect()
         except Exception:
             texto = ""
             metodo = "PDF sin capa de texto"
@@ -309,10 +432,11 @@ def extraer_texto_archivo(uploaded_file):
 
     if nombre.endswith((".png", ".jpg", ".jpeg")):
         try:
-            reader = obtener_reader_ocr()
-            img = Image.open(io.BytesIO(raw))
-            img = ImageOps.exif_transpose(img).convert("RGB")
-            texto, metodo = ejecutar_ocr_imagen(img, reader)
+            with Image.open(io.BytesIO(raw)) as im_raw:
+                img = ImageOps.exif_transpose(im_raw).convert("RGB")
+            texto, metodo = ejecutar_ocr_imagen(img)
+            del img
+            gc.collect()
         except Exception:
             texto = ""
             metodo = "Error en OCR"
@@ -330,6 +454,14 @@ def limpiar_nombre_ocr(nombre):
     )[0]
     cortado = re.sub(r"[^A-ZÁÉÍÓÚÑa-záéíóúñ\s]", " ", cortado)
     return re.sub(r"\s+", " ", cortado).strip().upper()
+
+
+def detectar_ciudad(texto):
+    t_up = (texto or "").upper()
+    for clave, valor in CIUDADES_CONOCIDAS:
+        if re.search(rf"\b{re.escape(clave)}\b", t_up):
+            return valor
+    return "Cali"
 
 
 def parsear_incapacidad(texto, df_usuarios=None):
@@ -354,7 +486,6 @@ def parsear_incapacidad(texto, df_usuarios=None):
     elif "DELAGENTE" in t_up or "COMFENALCO" in t_up:
         formato = "EPS delagente / Comfenalco Valle"
 
-    # Cortar antes de los datos del médico para evitar confundir cédulas
     texto_paciente = re.split(
         r"Profesional\s+(?:Responsable|que\s+Atiende)|INFORMACI[OÓ]N\s+DEL\s+PROFESIONAL|Firma\s+Med",
         texto,
@@ -467,6 +598,7 @@ def parsear_incapacidad(texto, df_usuarios=None):
         "cedula": cedula,
         "cargo": cargo,
         "area": area,
+        "ciudad": detectar_ciudad(texto_paciente),
         "encontrado_en_bd": encontrado_en_bd,
         "eps": eps,
         "cie10": cie10,
@@ -550,7 +682,8 @@ with st.sidebar:
     st.caption(f"Rol: `{rol}`")
     st.caption(f"Área: {user.get('ÁREA', '')}")
     if st.button("Cerrar Sesión", use_container_width=True):
-        del st.session_state["usuario"]
+        for k in ("usuario", "ocr_cache"):
+            st.session_state.pop(k, None)
         st.rerun()
 
 st.markdown(f"""
@@ -572,7 +705,7 @@ with tab_carga:
     st.subheader("Carga con Lector Óptico (PDF o Fotografía)")
     st.markdown("""
     <div class="tip-box">
-        <b>Tip para una lectura automática exacta:</b> Sube preferiblemente el <b>PDF original</b> que llega al correo.
+        <b>Tip para una lectura automática exacta y rápida:</b> Sube preferiblemente el <b>PDF original</b> que llega al correo.
         Si subes una foto, asegúrate de que esté derecha, bien iluminada, sin sombras y con los textos completos.
     </div>
     """, unsafe_allow_html=True)
@@ -585,6 +718,7 @@ with tab_carga:
         "cedula": cedula_u if rol == "COLABORADOR" else "",
         "cargo": user.get("CARGO", "Mensajero") if rol == "COLABORADOR" else "Mensajero",
         "area": user.get("ÁREA", "Operaciones / Mensajería") if rol == "COLABORADOR" else "Operaciones / Mensajería",
+        "ciudad": "Cali",
         "encontrado_en_bd": False,
         "eps": "",
         "cie10": "",
@@ -598,9 +732,27 @@ with tab_carga:
     metodo_lectura = ""
 
     if archivo:
-        with st.spinner("Analizando documento..."):
-            texto_crudo, metodo_lectura = extraer_texto_archivo(archivo)
-            leidos = parsear_incapacidad(texto_crudo, df_usuarios_bd) if texto_crudo else {"legible": False}
+        raw_bytes = archivo.getvalue()
+        file_hash = hashlib.sha256(raw_bytes).hexdigest()
+        cache = st.session_state.get("ocr_cache")
+
+        if cache and cache.get("hash") == file_hash:
+            texto_crudo = cache["texto"]
+            metodo_lectura = cache["metodo"]
+            leidos = cache["leidos"]
+        else:
+            with st.spinner("Analizando documento (solo se realiza una vez por archivo)..."):
+                texto_crudo, metodo_lectura = extraer_texto_bytes(archivo.name, raw_bytes)
+                leidos = parsear_incapacidad(texto_crudo, df_usuarios_bd) if texto_crudo else {"legible": False}
+            st.session_state["ocr_cache"] = {
+                "hash": file_hash,
+                "texto": texto_crudo,
+                "metodo": metodo_lectura,
+                "leidos": leidos,
+            }
+
+        del raw_bytes
+
         if not leidos.get("legible"):
             st.warning(
                 f"No se pudo detectar claramente la información ({metodo_lectura}). "
@@ -619,6 +771,8 @@ with tab_carga:
         if rol in ("ADMIN", "GESTION_HUMANA") and texto_crudo:
             with st.expander("🔍 Ver texto detectado (diagnóstico OCR)"):
                 st.text(texto_crudo)
+    else:
+        st.session_state.pop("ocr_cache", None)
 
     area_idx = AREAS_OPTS.index(datos["area"]) if datos["area"] in AREAS_OPTS else 0
     fecha_ref_mes = datos["fecha_inicial"] or datos["fecha_final"]
@@ -650,7 +804,7 @@ with tab_carga:
         c10, c11, c12 = st.columns(3)
         f_cargo = c10.text_input("Cargo", value=datos["cargo"])
         f_area = c11.selectbox("Área", AREAS_OPTS, index=area_idx)
-        f_ciudad = c12.text_input("Ciudad", value="Cali")
+        f_ciudad = c12.text_input("Ciudad", value=datos["ciudad"])
 
         c13, c14 = st.columns([1, 2])
         f_salario = c13.number_input("Salario Base (COP)", value=1750905, step=50000)
@@ -681,6 +835,7 @@ with tab_carga:
                     "observaciones": f_obs,
                     "operador": f"{nombre_u} ({rol})",
                 })
+                cargar_incapacidades.clear()
                 st.success(f"Registro guardado correctamente con ID **{nuevo_id}** y registrado en `Trazabilidad`.")
             except Exception as e:
                 st.error(f"Error al guardar en Google Sheets: {e}")
@@ -688,7 +843,11 @@ with tab_carga:
 if rol in ("ADMIN", "GESTION_HUMANA", "GERENCIA"):
     tab_base = tabs[1] if rol != "GERENCIA" else tabs[0]
     with tab_base:
-        st.subheader("Histórico de Incapacidades Registradas")
+        col_tb, col_rb = st.columns([3, 1])
+        col_tb.subheader("Histórico de Incapacidades Registradas")
+        if col_rb.button("🔄 Actualizar base"):
+            cargar_incapacidades.clear()
+            st.rerun()
         try:
             df_inc = cargar_incapacidades()
             if df_inc.empty:
@@ -715,7 +874,11 @@ if rol in ("ADMIN", "GESTION_HUMANA"):
 
 if rol == "COLABORADOR":
     with tabs[1]:
-        st.subheader("Mis Incapacidades Reportadas")
+        col_tm, col_rm = st.columns([3, 1])
+        col_tm.subheader("Mis Incapacidades Reportadas")
+        if col_rm.button("🔄 Actualizar"):
+            cargar_incapacidades.clear()
+            st.rerun()
         try:
             df_inc = cargar_incapacidades()
             df_mios = df_inc[df_inc["CÉDULA"].str.strip() == cedula_u.strip()]
