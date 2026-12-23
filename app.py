@@ -8,7 +8,7 @@ import pandas as pd
 import pdfplumber
 import requests
 import streamlit as st
-from PIL import Image
+from PIL import Image, ImageEnhance, ImageOps
 
 # ========================
 # CONFIGURACIÓN DE PÁGINA
@@ -45,8 +45,37 @@ st.markdown("""
         font-size: 0.9rem;
         color: #E2E8F0;
     }
+    .tip-box {
+        background-color: #EBF3FA;
+        border-left: 4px solid #1B3B6F;
+        padding: 10px 14px;
+        border-radius: 6px;
+        font-size: 0.88rem;
+        color: #1E293B;
+        margin-bottom: 12px;
+    }
 </style>
 """, unsafe_allow_html=True)
+
+MESES_NUM = {
+    "ene": 1, "enero": 1,
+    "feb": 2, "febrero": 2,
+    "mar": 3, "marzo": 3,
+    "abr": 4, "abril": 4,
+    "may": 5, "mayo": 5,
+    "jun": 6, "junio": 6,
+    "jul": 7, "julio": 7,
+    "ago": 8, "agosto": 8,
+    "sep": 9, "sept": 9, "septiembre": 9,
+    "oct": 10, "octubre": 10,
+    "nov": 11, "noviembre": 11,
+    "dic": 12, "diciembre": 12,
+}
+
+MESES_LISTA = [
+    "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
+    "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"
+]
 
 
 # ========================
@@ -86,8 +115,48 @@ def guardar_incapacidad(registro):
 
 
 # ========================
-# LECTOR ÓPTICO (PDF / OCR)
+# LECTOR ÓPTICO MULTI-FORMATO
 # ========================
+def normalizar_fecha(texto_fecha):
+    """Convierte fechas de Valle Salud, Metrosalud, SURA o delagente a YYYY-MM-DD."""
+    if not texto_fecha:
+        return ""
+    s = texto_fecha.strip().lower().replace(".", "")
+
+    # 1. dd/mm/yyyy o dd-mm-yyyy (delagente / SURA cabecera)
+    m = re.search(r"(\d{1,2})[/-](\d{1,2})[/-](\d{4})", s)
+    if m:
+        d, mo, y = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return f"{y:04d}-{mo:02d}-{d:02d}"
+
+    # 2. dd-dic-2026 (Valle Salud)
+    m = re.search(r"(\d{1,2})[-\s]+([a-z]+)[-\s]+(\d{4})", s)
+    if m and m.group(2) in MESES_NUM:
+        return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(2)]:02d}-{int(m.group(1)):02d}"
+
+    # 3. Nov 14/2026 (Metrosalud)
+    m = re.search(r"([a-z]+)\s*(\d{1,2})/(\d{4})", s)
+    if m and m.group(1) in MESES_NUM:
+        return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(1)]:02d}-{int(m.group(2)):02d}"
+
+    # 4. MARTES 01 DE DICIEMBRE DE 2026 (SURA)
+    m = re.search(r"(\d{1,2})\s+de\s+([a-z]+)\s+de\s+(\d{4})", s)
+    if m and m.group(2) in MESES_NUM:
+        return f"{int(m.group(3)):04d}-{MESES_NUM[m.group(2)]:02d}-{int(m.group(1)):02d}"
+
+    return texto_fecha.strip()
+
+
+def preprocesar_imagen_ocr(img):
+    """Mejora contraste y reduce marcas de agua/sombras para EasyOCR."""
+    gray = ImageOps.grayscale(img)
+    gray = ImageOps.autocontrast(gray, cutoff=2)
+    gray = ImageEnhance.Contrast(gray).enhance(1.6)
+    gray = ImageEnhance.Sharpness(gray).enhance(1.5)
+    return gray.convert("RGB")
+
+
 def extraer_texto_archivo(uploaded_file):
     nombre = uploaded_file.name.lower()
     raw = uploaded_file.read()
@@ -106,7 +175,8 @@ def extraer_texto_archivo(uploaded_file):
             import easyocr
             reader = easyocr.Reader(["es"], gpu=False)
             img = Image.open(io.BytesIO(raw)).convert("RGB")
-            result = reader.readtext(np.array(img), detail=0)
+            img_proc = preprocesar_imagen_ocr(img)
+            result = reader.readtext(np.array(img_proc), detail=0, paragraph=True)
             texto = "\n".join(result)
         except Exception:
             texto = ""
@@ -114,23 +184,76 @@ def extraer_texto_archivo(uploaded_file):
     return texto.strip()
 
 
+def limpiar_numero_doc(doc_str):
+    return re.sub(r"[^\d]", "", doc_str or "")
+
+
 def parsear_incapacidad(texto):
-    def buscar(patron):
-        m = re.search(patron, texto, re.IGNORECASE)
-        return m.group(1).strip() if m else ""
+    def buscar(patrones):
+        for pat in patrones:
+            m = re.search(pat, texto, re.IGNORECASE)
+            if m:
+                return m.group(1).strip()
+        return ""
 
-    paciente = buscar(r"Paciente:\s*([A-ZÁÉÍÓÚÑ\s]+)")
-    cedula = buscar(r"(?:CC|C\.C\.|No\.)\s*[:#]?\s*(\d{6,12})")
-    eps = buscar(r"(EPS\s+[A-ZÁÉÍÓÚÑ\s]+)")
-    cie10 = buscar(r"Diagnostico principal:\s*([A-Z]\d{2,3})")
-    causa = buscar(r"Causa Que Motiva La Atención:\s*([^\n]+)")
-    origen = buscar(r"Origen Incapacidad:\s*([^\n]+)")
-    prorroga = buscar(r"Prorroga:\s*(SI|NO)")
-    dias = buscar(r"Duracion:\s*\((\d+)\)")
-    f_ini = buscar(r"Desde\s+(\d{2}-[a-z]{3}\.?-\d{4})")
-    f_fin = buscar(r"Hasta\s+(\d{2}-[a-z]{3}\.?-\d{4})")
+    t_up = texto.upper()
 
-    c_up = (causa + " " + origen).upper()
+    # Detección de formato
+    formato_detectado = "Genérico"
+    if "VALLE SALUD" in t_up or "VALLESALUD" in t_up:
+        formato_detectado = "Valle Salud"
+    elif "METROSALUD" in t_up or "ALIANZA MEDELLIN" in t_up:
+        formato_detectado = "Metrosalud / Savia Salud"
+    elif "EPS SURAMERICANA" in t_up or "EPS SURA" in t_up:
+        formato_detectado = "EPS SURA"
+    elif "DELAGENTE" in t_up or "COMFENALCO VALLE" in t_up:
+        formato_detectado = "EPS delagente / Comfenalco Valle"
+
+    # Nombre del paciente
+    paciente = buscar([
+        r"Apellidos y Nombres:\s*([A-ZÁÉÍÓÚÑ\s]{5,60})",
+        r"Paciente\s*[:\n]?\s*([A-ZÁÉÍÓÚÑ\s]{5,60})",
+        r"CC\s*[-\s]?\s*[\d\.]{6,12}\s+([A-ZÁÉÍÓÚÑ\s]{5,60})",
+    ])
+    paciente = re.sub(r"\s+(Edad|Identificaci[oó]n|Tipo\s+Doc|Sexo).*", "", paciente, flags=re.IGNORECASE).strip()
+
+    # Cédula
+    cedula_raw = buscar([
+        r"Tipo Doc:\s*CC\s*No\.?\s*([\d\.]{6,13})",
+        r"Identificaci[oó]n\s*[:\n]?\s*CC\s*([\d\.]{6,13})",
+        r"Documento:\s*\|\s*([\d\.]{6,13})",
+        r"Documento:\s*([\d\.]{6,13})",
+        r"(?:CC|C\.C\.)\s*[-\s:]?\s*([\d\.]{6,13})",
+    ])
+    cedula = limpiar_numero_doc(cedula_raw)
+
+    # EPS
+    eps = buscar([
+        r"Entidad Promotora de Salud.*?:\s*([^\n]+)",
+        r"Entidad:\s*([^\n]+)",
+        r"EPS\s*[:\n]?\s*(COMFENALCO VALLE EPS|NUEVA EPS|EPS SANITAS|SANITAS|EPS SURA|SURA|ALIANZA MEDELLIN[^\n]*)",
+        r"(COMFENALCO VALLE EPS|NUEVA EPS|EPS SANITAS|ALIANZA MEDELLIN ANTIOQUIA EPS SAS)",
+    ])
+    if not eps and formato_detectado == "EPS SURA":
+        eps = "EPS SURA"
+
+    # CIE-10
+    cie10 = buscar([
+        r"Diagn[oó]stico\s+principal\s*[:\n]?\s*([A-Z]\d{2,3}[A-Z0-9]?)",
+        r"\b([A-Z]\d{2}\d|[A-Z]\d{2}X)\b",
+    ]).upper()
+
+    # Causa / Origen -> Criterio Valentina
+    causa = buscar([
+        r"Causa\s+[Qq]ue\s+[Mm]otiva\s+[Ll]a\s+[Aa]tenci[oó]n\s*[:\n]?\s*([^\n]+)",
+    ])
+    origen = buscar([
+        r"Presunto\s+[Oo]rigen\s*[:\n]?\s*([^\n]+)",
+        r"Origen\s+Incapacidad\s*[:\n]?\s*([^\n]+)",
+        r"Origen\s*[:\n]?\s*([^\n]+)",
+    ])
+
+    c_up = f"{causa} {origen}".upper()
     criterio = "A.C.-E.G."
     if "TRANSITO" in c_up and ("LABORAL" in c_up or "TRABAJO" in c_up):
         criterio = "A.T.T."
@@ -141,18 +264,56 @@ def parsear_incapacidad(texto):
     elif "LABORAL" in c_up and "ENFERMEDAD" in c_up:
         criterio = "E.L."
 
+    # Prórroga / Clasificación
+    prorroga_txt = buscar([
+        r"Pr[oó]rroga\??\s*[:\n]?\s*(SI|NO)",
+        r"Clasificaci[oó]n\s*[:\n]?\s*(INICIAL|PR[OÓ]RROGA)",
+    ]).upper()
+    clasificacion = "PRÓRROGA" if prorroga_txt in ("SI", "PRORROGA", "PRÓRROGA") else "INICIAL"
+
+    # Fechas
+    f_ini_raw = buscar([
+        r"Desde\s+([0-9]{1,2}[-\s\.a-z]+[0-9]{4})",
+        r"Fecha\s+de\s+Inicio\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+        r"Fecha\s+[Ii]nicio\s*[:\n]?\s*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+    ])
+    f_fin_raw = buscar([
+        r"Hasta\s+([0-9]{1,2}[-\s\.a-z]+[0-9]{4})",
+        r"Fecha\s+de\s+Terminaci[oó]n\s*[:\n]?\s*([A-Za-z]{3}\.?\s*\d{1,2}/\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+        r"Fecha\s+[Ff]in\s*[:\n]?\s*([A-Za-zÁÉÍÓÚáéíóú]+\s+\d{1,2}\s+DE\s+[A-Za-z]+\s+DE\s+\d{4}|\d{1,2}/\d{1,2}/\d{4})",
+    ])
+
+    f_ini = normalizar_fecha(f_ini_raw)
+    f_fin = normalizar_fecha(f_fin_raw)
+
+    # Días
+    dias = buscar([
+        r"Duraci[oó]n\s*[:\n]?\s*\(\s*(\d+)\s*\)",
+        r"D[ií]as\s*[:\n]?\s*(\d{1,3})\b",
+        r"Duraci[oó]n\s*[:\n]?\s*(\d{1,3})\b",
+    ])
+
     return {
+        "formato": formato_detectado,
         "paciente": paciente,
         "cedula": cedula,
         "eps": eps,
         "cie10": cie10,
         "criterio": criterio,
-        "clasificacion": "PRÓRROGA" if prorroga.upper() == "SI" else "INICIAL",
+        "clasificacion": clasificacion,
         "dias": dias,
         "fecha_inicial": f_ini,
         "fecha_final": f_fin,
         "legible": bool(cedula or cie10 or f_ini),
     }
+
+
+def detectar_mes_indice(fecha_iso):
+    try:
+        dt = datetime.strptime(fecha_iso, "%Y-%m-%d")
+        return dt.month - 1
+    except Exception:
+        return 0
 
 
 # ========================
@@ -207,7 +368,6 @@ rol = user.get("ROL", "COLABORADOR").strip().upper()
 nombre_u = user.get("NOMBRE COMPLETO", "")
 cedula_u = user.get("CÉDULA / USUARIO", "")
 
-# Sidebar con logo y perfil
 with st.sidebar:
     if os.path.exists(LOGO_PATH):
         st.image(LOGO_PATH, use_container_width=True)
@@ -225,7 +385,6 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-# Pestañas según rol
 if rol in ("ADMIN", "GESTION_HUMANA"):
     tabs = st.tabs(["📤 Registrar / Escanear Incapacidad", "📋 Base de Incapacidades", "👥 Directorio de Usuarios"])
 elif rol == "GERENCIA":
@@ -233,13 +392,20 @@ elif rol == "GERENCIA":
 else:
     tabs = st.tabs(["📤 Subir Mi Incapacidad", "📄 Mis Registros"])
 
-# Lógica de carga / escáner OCR
 tab_carga = tabs[0] if rol != "GERENCIA" else tabs[1]
 with tab_carga:
     st.subheader("Carga con Lector Óptico (PDF o Fotografía)")
+    st.markdown("""
+    <div class="tip-box">
+        <b>Tip para una lectura automática exacta:</b> Sube preferiblemente el <b>PDF original</b> que llega al correo.
+        Si subes una foto, asegúrate de que esté derecha, bien iluminada, sin sombras y con los textos completos.
+    </div>
+    """, unsafe_allow_html=True)
+
     archivo = st.file_uploader("Sube el soporte de la incapacidad (PDF, JPG o PNG)", type=["pdf", "jpg", "jpeg", "png"])
 
     datos = {
+        "formato": "",
         "paciente": nombre_u if rol == "COLABORADOR" else "",
         "cedula": cedula_u if rol == "COLABORADOR" else "",
         "eps": "",
@@ -258,17 +424,14 @@ with tab_carga:
         if not leidos.get("legible"):
             st.warning(
                 "No se pudo detectar claramente la información del documento (imagen borrosa, "
-                "recortada o escaneada con poca luz). Por favor toma una foto más clara o completa los campos manualmente."
+                "marca de agua fuerte o poca luz). Por favor sube el PDF original, toma una foto más clara "
+                "o completa los campos manualmente."
             )
         else:
-            st.success("Documento leído correctamente. Revisa y confirma antes de guardar.")
+            st.success(f"Documento leído correctamente (**Formato detectado: {leidos['formato']}**). Revisa y confirma antes de guardar.")
             datos.update(leidos)
 
     criterios_opts = ["A.T.", "A.T.T.", "E.L.", "A.C.-E.G.", "A.C.-E.G.-T"]
-    meses_opts = [
-        "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
-        "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"
-    ]
     areas_opts = [
         "Operaciones / Mensajería", "Administrativo", "Talento Humano", "SST",
         "Logística / Bodega", "Comercial", "Tecnología / Datos", "Otras Áreas"
@@ -296,7 +459,7 @@ with tab_carga:
         c7, c8, c9 = st.columns(3)
         f_ini = c7.text_input("Fecha Inicial (YYYY-MM-DD)", value=datos["fecha_inicial"])
         f_fin = c8.text_input("Fecha Final (YYYY-MM-DD)", value=datos["fecha_final"])
-        f_mes = c9.selectbox("Mes del Evento", meses_opts)
+        f_mes = c9.selectbox("Mes del Evento", MESES_LISTA, index=detectar_mes_indice(datos["fecha_inicial"]))
 
         c10, c11, c12 = st.columns(3)
         f_cargo = c10.text_input("Cargo", value=user.get("CARGO", "Mensajero"))
@@ -335,7 +498,6 @@ with tab_carga:
             except Exception as e:
                 st.error(f"Error al guardar en Google Sheets: {e}")
 
-# Pestaña de consulta general (ADMIN / GESTION_HUMANA / GERENCIA)
 if rol in ("ADMIN", "GESTION_HUMANA", "GERENCIA"):
     tab_base = tabs[1] if rol != "GERENCIA" else tabs[0]
     with tab_base:
@@ -349,7 +511,6 @@ if rol in ("ADMIN", "GESTION_HUMANA", "GERENCIA"):
         except Exception as e:
             st.error(f"No se pudo cargar la base: {e}")
 
-# Pestaña de directorio de usuarios (solo ADMIN y GESTION_HUMANA)
 if rol in ("ADMIN", "GESTION_HUMANA"):
     with tabs[2]:
         st.subheader("Usuarios Registrados en Google Sheets")
@@ -361,7 +522,6 @@ if rol in ("ADMIN", "GESTION_HUMANA"):
         except Exception as e:
             st.error(f"No se pudo cargar la pestaña Usuarios: {e}")
 
-# Pestaña de historial propio (COLABORADOR)
 if rol == "COLABORADOR":
     with tabs[1]:
         st.subheader("Mis Incapacidades Reportadas")
