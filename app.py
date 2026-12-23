@@ -3,20 +3,19 @@ import os
 import re
 from datetime import datetime
 
-import gspread
 import numpy as np
 import pandas as pd
 import pdfplumber
+import requests
 import streamlit as st
-from google.oauth2.service_account import Credentials
 from PIL import Image
 
 # ========================
 # CONFIGURACIÓN DE PÁGINA
 # ========================
-SPREADSHEET_ID = "1InO2u4wnfS5-fboo6hbnm9s4dKHPfe66r2sQJYLbM-U"
 ICONO_PATH = "sergem.ico" if os.path.exists("sergem.ico") else "🏥"
 LOGO_PATH = "sergemLogo.png"
+APPS_SCRIPT_URL = st.secrets.get("APPS_SCRIPT_URL", "")
 
 st.set_page_config(
     page_title="Gestión de Ausentismo — SERGEM",
@@ -51,76 +50,39 @@ st.markdown("""
 
 
 # ========================
-# CONEXIÓN A GOOGLE SHEETS
+# CONEXIÓN VÍA APPS SCRIPT
 # ========================
-@st.cache_resource
-def obtener_cliente_sheets():
-    scopes = [
-        "https://www.googleapis.com/auth/spreadsheets",
-        "https://www.googleapis.com/auth/drive",
-    ]
-    creds_dict = dict(st.secrets["gcp_service_account"])
-    creds = Credentials.from_service_account_info(creds_dict, scopes=scopes)
-    return gspread.authorize(creds)
-
-
 def cargar_usuarios():
-    client = obtener_cliente_sheets()
-    sh = client.open_by_key(SPREADSHEET_ID).worksheet("Usuarios")
-    valores = sh.get_all_values()
+    r = requests.get(APPS_SCRIPT_URL, params={"accion": "usuarios"}, timeout=30)
+    r.raise_for_status()
+    valores = r.json().get("data", [])
     if len(valores) < 3:
         return pd.DataFrame()
-    headers = valores[1]
-    filas = valores[2:]
-    df = pd.DataFrame(filas, columns=headers)
-    df = df[df["CÉDULA / USUARIO"].str.strip() != ""]
-    return df
+    df = pd.DataFrame(valores[2:], columns=valores[1])
+    return df[df["CÉDULA / USUARIO"].str.strip() != ""]
 
 
 def cargar_incapacidades():
-    client = obtener_cliente_sheets()
-    sh = client.open_by_key(SPREADSHEET_ID).worksheet("Base_Incapacidades")
-    valores = sh.get_all_values()
+    r = requests.get(APPS_SCRIPT_URL, params={"accion": "incapacidades"}, timeout=30)
+    r.raise_for_status()
+    valores = r.json().get("data", [])
     if len(valores) < 3:
         return pd.DataFrame()
-    headers = valores[1]
-    filas = valores[2:]
-    df = pd.DataFrame(filas, columns=headers)
-    df = df[df["ID"].str.strip() != ""]
-    return df
+    df = pd.DataFrame(valores[2:], columns=valores[1])
+    return df[df["ID"].str.strip() != ""]
 
 
 def guardar_incapacidad(registro):
-    client = obtener_cliente_sheets()
-    sh = client.open_by_key(SPREADSHEET_ID).worksheet("Base_Incapacidades")
-    valores_id = sh.col_values(1)
-    # Buscar la primera fila vacía desde la fila 3
-    fila_destino = max(3, len(valores_id) + 1)
-    nuevo_id = f"INC-{fila_destino - 2:03d}"
-
-    # Escribir solo columnas de entrada para respetar las fórmulas automáticas de Sheets
-    sh.update_cell(fila_destino, 1, nuevo_id)                         # ID
-    sh.update_cell(fila_destino, 2, datetime.now().strftime("%Y-%m-%d"))  # FECHA REGISTRO
-    sh.update_cell(fila_destino, 3, registro["mes"])                 # MES
-    sh.update_cell(fila_destino, 4, 2027)                            # AÑO
-    sh.update_cell(fila_destino, 5, registro["cedula"])              # CÉDULA
-    sh.update_cell(fila_destino, 6, registro["paciente"])            # NOMBRE
-    sh.update_cell(fila_destino, 7, registro["cargo"])               # CARGO
-    sh.update_cell(fila_destino, 8, registro["area"])                # ÁREA
-    sh.update_cell(fila_destino, 9, registro["ciudad"])              # CIUDAD
-    sh.update_cell(fila_destino, 10, "SERGEM")                       # CLIENTE
-    sh.update_cell(fila_destino, 11, registro["eps"])                # EPS / ARL
-    sh.update_cell(fila_destino, 12, registro["criterio"])           # TIPO EVENTO
-    sh.update_cell(fila_destino, 14, registro["clasificacion"])      # CLASIFICACIÓN
-    sh.update_cell(fila_destino, 15, registro["fecha_inicial"])      # FECHA INICIAL
-    sh.update_cell(fila_destino, 16, registro["fecha_final"])        # FECHA FINAL
-    sh.update_cell(fila_destino, 18, registro["dias_prorroga"])      # DÍAS PRÓRROGA
-    sh.update_cell(fila_destino, 20, 0)                              # DÍAS CARGADOS
-    sh.update_cell(fila_destino, 22, registro["cie10"])              # CÓDIGO CIE-10
-    sh.update_cell(fila_destino, 24, registro["salario_base"])       # SALARIO BASE
-    sh.update_cell(fila_destino, 29, "Pendiente")                    # ESTADO
-    sh.update_cell(fila_destino, 30, registro["observaciones"])      # SOPORTE / OBS
-    return nuevo_id
+    r = requests.post(
+        APPS_SCRIPT_URL,
+        json={"accion": "guardar_incapacidad", "registro": registro},
+        timeout=30,
+    )
+    r.raise_for_status()
+    res = r.json()
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error", "Error desconocido al guardar"))
+    return res["id"]
 
 
 # ========================
@@ -197,18 +159,15 @@ def parsear_incapacidad(texto):
 # PANTALLA DE LOGIN
 # ========================
 def mostrar_login():
-    col_izq, col_centro, col_der = st.columns([1, 1.4, 1])
+    _, col_centro, _ = st.columns([1, 1.4, 1])
     with col_centro:
         if os.path.exists(LOGO_PATH):
             st.image(LOGO_PATH, width=220)
         st.markdown("### Portal de Gestión de Ausentismo")
         st.caption("Ingresa con tu usuario o número de cédula asignado por Gestión Humana.")
 
-        if "gcp_service_account" not in st.secrets:
-            st.error(
-                "Falta configurar `gcp_service_account` en los **Secrets** de Streamlit Cloud "
-                "y compartir la hoja de Google Sheets con el correo de la cuenta de servicio."
-            )
+        if not APPS_SCRIPT_URL:
+            st.error("Falta configurar `APPS_SCRIPT_URL` en los **Secrets** de Streamlit Cloud.")
             return
 
         with st.form("form_login"):
@@ -219,14 +178,16 @@ def mostrar_login():
         if btn:
             try:
                 df_u = cargar_usuarios()
+                if df_u.empty:
+                    st.warning("La pestaña `Usuarios` aún no tiene registros activos.")
+                    return
                 match = df_u[
                     (df_u["CÉDULA / USUARIO"].str.strip().str.lower() == usuario_in.strip().lower())
                     & (df_u["CONTRASEÑA"].str.strip() == clave_in.strip())
                     & (df_u["ACTIVO"].str.strip().str.upper() == "SI")
                 ]
                 if not match.empty:
-                    fila = match.iloc[0].to_dict()
-                    st.session_state["usuario"] = fila
+                    st.session_state["usuario"] = match.iloc[0].to_dict()
                     st.rerun()
                 else:
                     st.error("Usuario, contraseña incorrectos o cuenta inactiva.")
@@ -304,10 +265,14 @@ with tab_carga:
             datos.update(leidos)
 
     criterios_opts = ["A.T.", "A.T.T.", "E.L.", "A.C.-E.G.", "A.C.-E.G.-T"]
-    meses_opts = ["ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
-                  "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"]
-    areas_opts = ["Operaciones / Mensajería", "Administrativo", "Talento Humano", "SST",
-                  "Logística / Bodega", "Comercial", "Tecnología / Datos", "Otras Áreas"]
+    meses_opts = [
+        "ENERO", "FEBRERO", "MARZO", "ABRIL", "MAYO", "JUNIO",
+        "JULIO", "AGOSTO", "SEPTIEMBRE", "OCTUBRE", "NOVIEMBRE", "DICIEMBRE"
+    ]
+    areas_opts = [
+        "Operaciones / Mensajería", "Administrativo", "Talento Humano", "SST",
+        "Logística / Bodega", "Comercial", "Tecnología / Datos", "Otras Áreas"
+    ]
 
     with st.form("form_guardar_incapacidad"):
         c1, c2, c3 = st.columns(3)
@@ -317,11 +282,16 @@ with tab_carga:
 
         c4, c5, c6 = st.columns(3)
         f_criterio = c4.selectbox(
-            "Tipo de Evento", criterios_opts,
+            "Tipo de Evento",
+            criterios_opts,
             index=criterios_opts.index(datos["criterio"]) if datos["criterio"] in criterios_opts else 3
         )
         f_cie = c5.text_input("Código CIE-10", value=datos["cie10"])
-        f_clasif = c6.selectbox("Clasificación", ["INICIAL", "PRÓRROGA"], index=1 if datos["clasificacion"] == "PRÓRROGA" else 0)
+        f_clasif = c6.selectbox(
+            "Clasificación",
+            ["INICIAL", "PRÓRROGA"],
+            index=1 if datos["clasificacion"] == "PRÓRROGA" else 0
+        )
 
         c7, c8, c9 = st.columns(3)
         f_ini = c7.text_input("Fecha Inicial (YYYY-MM-DD)", value=datos["fecha_inicial"])
