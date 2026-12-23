@@ -1,7 +1,7 @@
 streamlit
 pdfplumber
 Pillow
-easyocr
+pytesseract
 numpy
 pandas
 requests
